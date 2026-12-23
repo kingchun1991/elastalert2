@@ -67,8 +67,11 @@ class ElastAlerter(object):
         parser.add_argument('--debug', action='store_true', dest='debug', help='Suppresses alerts and prints information instead. '
                                                                                'Not compatible with `--verbose`')
         parser.add_argument('--rule', dest='rule', help='Run only a specific rule (by filename, must still be in rules folder)')
-        parser.add_argument('--silence', dest='silence', help='Silence rule for a time period. Must be used with --rule. Usage: '
-                                                              '--silence <units>=<number>, eg. --silence hours=2')
+        silence_group = parser.add_mutually_exclusive_group()
+        silence_group.add_argument('--silence', dest='silence', help='Silence rule for a time period. Must be used with --rule. Usage: '
+                                                                     '--silence <units>=<number>, eg. --silence hours=2')
+        silence_group.add_argument('--unsilence', action='store_true', dest='unsilence',
+                                   help='End the silence set by --silence. Must be used with --rule.')
         parser.add_argument(
             "--silence_qk_value",
             dest="silence_qk_value",
@@ -214,6 +217,8 @@ class ElastAlerter(object):
 
         if self.args.silence:
             self.silence()
+        if self.args.unsilence:
+            self.unsilence()
 
         self.alert_lock = threading.Lock()
 
@@ -962,6 +967,7 @@ class ElastAlerter(object):
             rule['type'].garbage_collect(endtime)
 
         # Process any new matches
+        self.refresh_silence(rule)
         num_matches = len(rule['type'].matches)
         while rule['type'].matches:
             match = rule['type'].matches.pop(0)
@@ -1911,6 +1917,56 @@ class ElastAlerter(object):
 
         elastalert_logger.info('Success. %s will be silenced until %s' % (silence_cache_key, silence_ts))
 
+    def unsilence(self):
+        """ End the silence of a rule. --unsilence and --rule must be passed as args. """
+        if self.debug or self.args.silence_qk_value or not self.args.rule:
+            elastalert_logger.error('--unsilence must be used with --rule, and not with --debug or --silence_qk_value')
+            exit(1)
+
+        if len(self.rules) != 1:
+            elastalert_logger.error('--rule must name one enabled rule, but %s names %d' % (self.args.rule, len(self.rules)))
+            exit(1)
+
+        silence_cache_key = self.rules[0]['name'] + "._silence"
+        index = self.writeback_es.resolve_writeback_index(self.writeback_index, 'silence')
+        try:
+            # Makes a silence set just now deletable too; skipped if the account may not refresh
+            self.writeback_es.indices.refresh(index=index, ignore=403)
+            res = self.writeback_es.delete_by_query(index=index, body={'query': {'term': {'rule_name': silence_cache_key}}})
+        except ElasticsearchException as e:
+            elastalert_logger.error('Failed to delete the silence from Elasticsearch: %s' % (e))
+            exit(1)
+
+        elastalert_logger.warning('Deleted %s silence(s) of %s' % (res['deleted'], silence_cache_key))
+
+    def refresh_silence(self, rule):
+        """ If rule is silenced, ask Elasticsearch when its silence ends now: --unsilence may have deleted it, and
+        --silence may have set a shorter one since. """
+        silence_cache_key = rule['name'] + "._silence"
+        if not self.is_silenced(silence_cache_key, check_cache_only=True):
+            return
+
+        index = self.writeback_es.resolve_writeback_index(self.writeback_index, 'silence')
+        query = {'query': {'term': {'rule_name': silence_cache_key}}, 'sort': {'until': {'order': 'desc'}}}
+        try:
+            res = self.writeback_es.search(index=index, size=1, body=query, _source_includes=['until'])
+        except ElasticsearchException as e:
+            # Stay silenced until Elasticsearch can tell
+            elastalert_logger.warning('Could not check the silence of %s: %s' % (rule['name'], e))
+            return
+
+        # A shard that did not answer may be the one holding the silence
+        if res.get('timed_out') or res.get('_shards', {}).get('failed'):
+            elastalert_logger.warning('Could not check the silence of %s: only part of the index answered' % (rule['name']))
+            return
+
+        if res['hits']['hits']:
+            until = ts_to_dt(res['hits']['hits'][0]['_source']['until'])
+            self.silence_cache[silence_cache_key] = (until, self.silence_cache[silence_cache_key][1])
+        else:
+            elastalert_logger.info('%s is no longer silenced' % (rule['name']))
+            del self.silence_cache[silence_cache_key]
+
     def set_realert(self, silence_cache_key, timestamp, exponent):
         """ Write a silence to Elasticsearch for silence_cache_key until timestamp. """
         body = {'exponent': exponent,
@@ -2166,7 +2222,7 @@ def main(args=None):
         p = PrometheusWrapper(client)
         p.start()
 
-    if not client.args.silence:
+    if not client.args.silence and not client.args.unsilence:
         client.start()
 
 
