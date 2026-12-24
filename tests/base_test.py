@@ -10,6 +10,7 @@ from elasticsearch.exceptions import ConnectionError
 from elasticsearch.exceptions import ElasticsearchException
 
 from elastalert.alerts import Alerter
+from elastalert.elastalert import ElastAlerter
 from elastalert.elastalert import main
 from elastalert.enhancements import BaseEnhancement
 from elastalert.enhancements import DropMatchException
@@ -761,6 +762,20 @@ def test_main_does_not_start_to_silence_or_unsilence(silence, unsilence, starts)
         client.return_value.prometheus_port = None
         main(['--rule', 'test_rule.yaml'])
     assert client.return_value.start.call_count == starts
+
+
+@pytest.mark.parametrize('args, calls', [(['--unsilence'], 1), ([], 0)])
+def test_unsilence_argument(ea, args, calls):
+    with mock.patch('elastalert.elastalert.load_conf', return_value=ea.conf):
+        with mock.patch('elastalert.elastalert.BackgroundScheduler'):
+            with mock.patch.object(ElastAlerter, 'unsilence') as unsilence:
+                ElastAlerter(['--rule', 'test_rule.yaml'] + args)
+    assert unsilence.call_count == calls
+
+
+def test_silence_and_unsilence_cannot_be_used_together(ea):
+    with pytest.raises(SystemExit):
+        ea.parse_args(['--silence', 'hours=4', '--unsilence'])
 
 
 def test_compound_query_key(ea):
